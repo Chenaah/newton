@@ -768,7 +768,7 @@ add_example_test(
     TestSoftbodyExamples,
     name="softbody.example_softbody_starfish",
     devices=cuda_test_devices,
-    test_options={"num-frames": 120},
+    test_options={"num-frames": 240},
     use_viewer=True,
 )
 

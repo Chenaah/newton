@@ -21,6 +21,38 @@ import newton
 import newton.examples
 
 
+@wp.kernel
+def _restore_particle_masses(
+    indices: wp.array(dtype=int),
+    masses: wp.array(dtype=float),
+    inv_masses: wp.array(dtype=float),
+    particle_mass: wp.array(dtype=float),
+    particle_inv_mass: wp.array(dtype=float),
+):
+    tid = wp.tid()
+    particle_index = indices[tid]
+    particle_mass[particle_index] = masses[tid]
+    particle_inv_mass[particle_index] = inv_masses[tid]
+
+
+@wp.kernel
+def _apply_radial_release_velocity(
+    particle_q: wp.array(dtype=wp.vec3),
+    particle_qd: wp.array(dtype=wp.vec3),
+    center: wp.vec3,
+    radial_speed: float,
+    lift_speed: float,
+):
+    tid = wp.tid()
+    rel = particle_q[tid] - center
+    radial = wp.vec3(rel[0], 0.0, rel[2])
+    radial_len = wp.length(radial)
+    kick = wp.vec3(0.0, 0.0, lift_speed)
+    if radial_len > 1.0e-6:
+        kick += radial * (radial_speed / radial_len)
+    particle_qd[tid] = particle_qd[tid] + kick
+
+
 def _distance_to_segment_sq(point: np.ndarray, end: np.ndarray) -> float:
     """Return the squared distance from a 2D point to the segment [0, end]."""
     denom = float(np.dot(end, end))
@@ -118,6 +150,9 @@ class Example:
     def __init__(self, viewer, args):
         self.viewer = viewer
         self.solver_type = args.solver
+        self.release_time = args.release_time
+        self.release_kick_speed = args.release_kick_speed
+        self.released = False
         self.sim_time = 0.0
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
@@ -140,6 +175,7 @@ class Example:
 
         mesh, fixed_vertex_ids = _create_starfish_mesh()
         start_vertex = len(builder.particle_q)
+        fixed_particle_indices = start_vertex + fixed_vertex_ids
 
         builder.add_soft_mesh(
             pos=wp.vec3(0.0, 0.0, 2.0),
@@ -154,7 +190,16 @@ class Example:
             particle_radius=particle_radius,
         )
 
-        self.fixed_particle_indices = start_vertex + fixed_vertex_ids
+        fixed_particle_masses = np.array(
+            [builder.particle_mass[int(particle_index)] for particle_index in fixed_particle_indices],
+            dtype=np.float32,
+        )
+
+        self.fixed_particle_indices = fixed_particle_indices
+        self.fixed_particle_indices_wp = wp.array(self.fixed_particle_indices, dtype=int)
+        self.fixed_particle_masses = wp.array(fixed_particle_masses, dtype=float)
+        self.fixed_particle_inv_masses = wp.array(1.0 / fixed_particle_masses, dtype=float)
+
         for particle_index in self.fixed_particle_indices:
             builder.particle_mass[int(particle_index)] = 0.0
 
@@ -168,8 +213,11 @@ class Example:
         self.solver = newton.solvers.SolverVBD(
             model=self.model,
             iterations=self.iterations,
-            particle_enable_self_contact=False,
-            particle_enable_tile_solve=False,
+            particle_enable_self_contact=True,
+            particle_self_contact_radius=0.03,
+            particle_self_contact_margin=0.05,
+            particle_topological_contact_filter_threshold=1,
+            particle_enable_tile_solve=True,
         )
 
         self.state_0 = self.model.state()
@@ -188,12 +236,39 @@ class Example:
         self.capture()
 
     def capture(self):
-        if wp.get_device().is_cuda:
+        # Timed release changes particle mass buffers, so keep stepping explicit.
+        if wp.get_device().is_cuda and self.release_time <= 0.0:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph
         else:
             self.graph = None
+
+    def release_starfish(self):
+        wp.launch(
+            _restore_particle_masses,
+            dim=len(self.fixed_particle_indices),
+            inputs=[
+                self.fixed_particle_indices_wp,
+                self.fixed_particle_masses,
+                self.fixed_particle_inv_masses,
+                self.model.particle_mass,
+                self.model.particle_inv_mass,
+            ],
+        )
+        release_center = wp.vec3(*np.mean(self.state_0.particle_q.numpy(), axis=0).tolist())
+        wp.launch(
+            _apply_radial_release_velocity,
+            dim=self.model.particle_count,
+            inputs=[
+                self.state_0.particle_q,
+                self.state_0.particle_qd,
+                release_center,
+                self.release_kick_speed,
+                0.15 * self.release_kick_speed,
+            ],
+        )
+        self.released = True
 
     def simulate(self):
         for _ in range(self.sim_substeps):
@@ -207,6 +282,9 @@ class Example:
             self.state_0, self.state_1 = self.state_1, self.state_0
 
     def step(self):
+        if not self.released and self.sim_time >= self.release_time:
+            self.release_starfish()
+
         if self.graph:
             wp.capture_launch(self.graph)
         else:
@@ -224,11 +302,17 @@ class Example:
         assert np.all(max_pos - min_pos < np.array([3.0, 1.0, 3.0])), "Starfish bounding box exploded unexpectedly"
 
         fixed_positions = particle_q[self.fixed_particle_indices]
-        assert np.allclose(
-            fixed_positions,
-            self.fixed_particle_positions,
-            atol=1.0e-5,
-        ), "Pinned starfish vertices drifted from their initial positions"
+        if self.release_time > 0.0 and self.sim_time >= self.release_time:
+            displacement = np.linalg.norm(fixed_positions - self.fixed_particle_positions, axis=1)
+            assert self.released, "Starfish was not released"
+            assert min_pos[2] < 0.5, "Starfish did not drop close to the floor after release"
+            assert np.max(displacement) > 0.05, "Released starfish vertices did not move after the drop"
+        else:
+            assert np.allclose(
+                fixed_positions,
+                self.fixed_particle_positions,
+                atol=1.0e-5,
+            ), "Pinned starfish vertices drifted from their initial positions"
 
     def render(self):
         self.viewer.begin_frame(self.sim_time)
@@ -245,6 +329,18 @@ class Example:
             type=str,
             choices=["vbd"],
             default="vbd",
+        )
+        parser.add_argument(
+            "--release-time",
+            help="Time in seconds before the starfish is released and drops to the floor.",
+            type=float,
+            default=3.0,
+        )
+        parser.add_argument(
+            "--release-kick-speed",
+            help="Initial outward velocity applied when releasing the starfish to help it unfold.",
+            type=float,
+            default=0.,
         )
         return parser
 
