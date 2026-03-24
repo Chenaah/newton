@@ -13,6 +13,7 @@
 ###########################################################################
 
 import math
+import argparse
 
 import numpy as np
 import warp as wp
@@ -51,6 +52,15 @@ def _apply_radial_release_velocity(
     if radial_len > 1.0e-6:
         kick += radial * (radial_speed / radial_len)
     particle_qd[tid] = particle_qd[tid] + kick
+
+
+@wp.kernel
+def _add_uniform_particle_force(
+    particle_f: wp.array(dtype=wp.vec3),
+    force: wp.vec3,
+):
+    tid = wp.tid()
+    particle_f[tid] = particle_f[tid] + force
 
 
 def _distance_to_segment_sq(point: np.ndarray, end: np.ndarray) -> float:
@@ -152,7 +162,14 @@ class Example:
         self.solver_type = args.solver
         self.release_time = args.release_time
         self.release_kick_speed = args.release_kick_speed
+        self.push_force = args.push_force
+        self.push_duration = args.push_duration
+        self.show_push_force = args.show_push_force
+        self.push_floor_height = 0.35
         self.released = False
+        self.push_started = False
+        self.push_end_time = 0.0
+        self.push_visual_end_time = 0.0
         self.sim_time = 0.0
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
@@ -226,6 +243,8 @@ class Example:
         self.contacts = self.model.contacts()
 
         self.fixed_particle_positions = self.state_0.particle_q.numpy()[self.fixed_particle_indices].copy()
+        self.initial_center_x = float(np.mean(self.state_0.particle_q.numpy()[:, 0]))
+        self.push_force_per_particle = wp.vec3(self.push_force / self.model.particle_count, 0.0, 0.0)
 
         self.viewer.set_model(self.model)
         self.viewer.set_camera(
@@ -270,11 +289,31 @@ class Example:
         )
         self.released = True
 
+    def start_floor_push(self):
+        self.push_started = True
+        self.push_end_time = self.sim_time + self.push_duration
+        self.push_visual_end_time = self.push_end_time + 1.5
+
+    def should_apply_push(self) -> bool:
+        return self.push_started and self.sim_time < self.push_end_time
+
+    def should_render_push(self) -> bool:
+        return self.push_started and self.sim_time < self.push_visual_end_time
+
+    def is_on_floor(self) -> bool:
+        return float(np.min(self.state_0.particle_q.numpy()[:, 2])) < self.push_floor_height
+
     def simulate(self):
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
 
             self.viewer.apply_forces(self.state_0)
+            if self.should_apply_push():
+                wp.launch(
+                    _add_uniform_particle_force,
+                    dim=self.model.particle_count,
+                    inputs=[self.state_0.particle_f, self.push_force_per_particle],
+                )
 
             self.model.collide(self.state_0, self.contacts)
             self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
@@ -284,6 +323,8 @@ class Example:
     def step(self):
         if not self.released and self.sim_time >= self.release_time:
             self.release_starfish()
+        if self.released and not self.push_started and self.is_on_floor():
+            self.start_floor_push()
 
         if self.graph:
             wp.capture_launch(self.graph)
@@ -307,6 +348,8 @@ class Example:
             assert self.released, "Starfish was not released"
             assert min_pos[2] < 0.5, "Starfish did not drop close to the floor after release"
             assert np.max(displacement) > 0.05, "Released starfish vertices did not move after the drop"
+            assert self.push_started, "Floor push did not start after the starfish landed"
+            assert np.mean(particle_q[:, 0]) > self.initial_center_x + 0.01, "Push did not move the starfish in +x"
         else:
             assert np.allclose(
                 fixed_positions,
@@ -318,6 +361,22 @@ class Example:
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
         self.viewer.log_contacts(self.contacts, self.state_0)
+        if self.show_push_force and self.should_render_push():
+            center = np.mean(self.state_0.particle_q.numpy(), axis=0)
+            arrow_root = wp.vec3(center[0] - 0.25, center[1], center[2] + 0.35)
+            arrow_mid = wp.vec3(center[0] + 0.35, center[1], center[2] + 0.35)
+            arrow_tip = wp.vec3(center[0] + 0.55, center[1], center[2] + 0.35)
+            arrow_head_up = wp.vec3(center[0] + 0.47, center[1], center[2] + 0.42)
+            arrow_head_down = wp.vec3(center[0] + 0.47, center[1], center[2] + 0.28)
+            self.viewer.log_lines(
+                "/starfish_push_force",
+                wp.array([arrow_root, arrow_mid, arrow_head_up, arrow_head_down], dtype=wp.vec3),
+                wp.array([arrow_mid, arrow_tip, arrow_tip, arrow_tip], dtype=wp.vec3),
+                colors=(1.0, 0.45, 0.1),
+                width=0.05,
+            )
+        else:
+            self.viewer.log_lines("/starfish_push_force", None, None, None)
         self.viewer.end_frame()
 
     @staticmethod
@@ -340,7 +399,25 @@ class Example:
             "--release-kick-speed",
             help="Initial outward velocity applied when releasing the starfish to help it unfold.",
             type=float,
-            default=0.,
+            default=0.6,
+        )
+        parser.add_argument(
+            "--push-force",
+            help="Total external force magnitude [N] applied in +x after the starfish lands.",
+            type=float,
+            default=80.0,
+        )
+        parser.add_argument(
+            "--push-duration",
+            help="Duration in seconds for the post-landing external push.",
+            type=float,
+            default=1.0,
+        )
+        parser.add_argument(
+            "--show-push-force",
+            help="Whether to render the post-landing push-force arrow.",
+            action=argparse.BooleanOptionalAction,
+            default=True,
         )
         return parser
 
