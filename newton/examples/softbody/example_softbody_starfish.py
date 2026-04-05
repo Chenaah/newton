@@ -6,14 +6,15 @@
 #
 # This simulation demonstrates a hanging volumetric soft body shaped like a
 # five-arm starfish. The starfish is built from five bar-like arms merged into
-# a single tetrahedral mesh and uses a single damping value of 1e-4.
+# a single tetrahedral mesh with a larger modular layout and tuned damping for
+# softer settling after impact.
 #
 # Command: uv run -m newton.examples softbody_starfish
 #
 ###########################################################################
 
-import math
 import argparse
+import math
 
 import numpy as np
 import warp as wp
@@ -156,10 +157,19 @@ def _create_starfish_mesh(
     return mesh, fixed_vertex_ids
 
 
+_BASELINE_STARFISH_PARTICLE_COUNT = _create_starfish_mesh()[0].vertices.shape[0]
+
+
 class Example:
     def __init__(self, viewer, args):
         self.viewer = viewer
         self.solver_type = args.solver
+        self.arm_length_modules = args.arm_length_modules
+        self.arm_half_width_modules = args.arm_half_width_modules
+        self.hub_radius_modules = args.hub_radius_modules
+        self.thickness_modules = args.thickness_modules
+        self.material_damping = args.material_damping
+        self.contact_damping = args.contact_damping
         self.release_time = args.release_time
         self.release_kick_speed = args.release_kick_speed
         self.push_force = args.push_force
@@ -188,9 +198,14 @@ class Example:
         density = 1.0e3
         k_mu = 1.0e5
         k_lambda = 1.0e5
-        k_damp = 1.0e-4
+        k_damp = self.material_damping
 
-        mesh, fixed_vertex_ids = _create_starfish_mesh()
+        mesh, fixed_vertex_ids = _create_starfish_mesh(
+            arm_length_cells=self.arm_length_modules,
+            arm_half_width_cells=self.arm_half_width_modules,
+            hub_radius_cells=self.hub_radius_modules,
+            thickness_cells=self.thickness_modules,
+        )
         start_vertex = len(builder.particle_q)
         fixed_particle_indices = start_vertex + fixed_vertex_ids
 
@@ -224,7 +239,7 @@ class Example:
 
         self.model = builder.finalize()
         self.model.soft_contact_ke = 1.0e2
-        self.model.soft_contact_kd = 0.0
+        self.model.soft_contact_kd = self.contact_damping
         self.model.soft_contact_mu = 1.0
 
         self.solver = newton.solvers.SolverVBD(
@@ -244,7 +259,12 @@ class Example:
 
         self.fixed_particle_positions = self.state_0.particle_q.numpy()[self.fixed_particle_indices].copy()
         self.initial_center_x = float(np.mean(self.state_0.particle_q.numpy()[:, 0]))
-        self.push_force_per_particle = wp.vec3(self.push_force / self.model.particle_count, 0.0, 0.0)
+        push_force_scale = self.model.particle_count / _BASELINE_STARFISH_PARTICLE_COUNT
+        self.push_force_per_particle = wp.vec3(
+            self.push_force * push_force_scale / self.model.particle_count,
+            0.0,
+            0.0,
+        )
 
         self.viewer.set_model(self.model)
         self.viewer.set_camera(
@@ -390,6 +410,42 @@ class Example:
             default="vbd",
         )
         parser.add_argument(
+            "--arm-length-modules",
+            help="Number of cube modules from the starfish center toward each arm tip.",
+            type=int,
+            default=20,
+        )
+        parser.add_argument(
+            "--arm-half-width-modules",
+            help="Half-width of each arm in cube modules.",
+            type=float,
+            default=1.6,
+        )
+        parser.add_argument(
+            "--hub-radius-modules",
+            help="Radius of the central hub in cube modules.",
+            type=float,
+            default=2.8,
+        )
+        parser.add_argument(
+            "--thickness-modules",
+            help="Number of cube modules through the starfish thickness.",
+            type=int,
+            default=3,
+        )
+        parser.add_argument(
+            "--material-damping",
+            help="Volumetric damping coefficient applied to the starfish material.",
+            type=float,
+            default=5.0e-3,
+        )
+        parser.add_argument(
+            "--contact-damping",
+            help="Soft-contact damping coefficient used when the starfish hits the ground.",
+            type=float,
+            default=1.0e-3,
+        )
+        parser.add_argument(
             "--release-time",
             help="Time in seconds before the starfish is released and drops to the floor.",
             type=float,
@@ -399,7 +455,7 @@ class Example:
             "--release-kick-speed",
             help="Initial outward velocity applied when releasing the starfish to help it unfold.",
             type=float,
-            default=0.6,
+            default=0.4,
         )
         parser.add_argument(
             "--push-force",
