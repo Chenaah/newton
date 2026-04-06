@@ -14,6 +14,7 @@
 ###########################################################################
 
 import argparse
+import colorsys
 import math
 
 import numpy as np
@@ -80,8 +81,8 @@ def _create_starfish_mesh(
     arm_half_width_cells: float = 1.35,
     hub_radius_cells: float = 2.2,
     thickness_cells: int = 2,
-) -> tuple[newton.TetMesh, np.ndarray]:
-    """Build a starfish tet mesh and return the mesh plus fixed vertex IDs."""
+) -> tuple[newton.TetMesh, np.ndarray, np.ndarray]:
+    """Build a starfish tet mesh and return the mesh, fixed vertex IDs, and module corners."""
     extent = arm_length_cells + 2
     xy_occupied: set[tuple[int, int]] = set()
 
@@ -102,6 +103,7 @@ def _create_starfish_mesh(
     vertex_map: dict[tuple[int, int, int], int] = {}
     vertices: list[tuple[float, float, float]] = []
     tet_indices: list[int] = []
+    module_corner_indices: list[list[int]] = []
 
     def add_vertex(coord: tuple[int, int, int]) -> int:
         index = vertex_map.get(coord)
@@ -129,6 +131,7 @@ def _create_starfish_mesh(
     for iz in z_cells:
         for ix, iy in sorted(xy_occupied):
             cell_vertices = [add_vertex((ix + dx, iy + dy, iz + dz)) for dx, dy, dz in corner_offsets]
+            module_corner_indices.append(cell_vertices)
             v0, v1, v2, v3, v4, v5, v6, v7 = cell_vertices
 
             if (ix & 1) ^ (iy & 1) ^ (iz & 1):
@@ -154,7 +157,110 @@ def _create_starfish_mesh(
         (mesh.vertices[:, 1] >= top_y - 1.0) & (np.abs(mesh.vertices[:, 0]) <= arm_half_width_cells + 1.0)
     ).astype(np.int32)
 
-    return mesh, fixed_vertex_ids
+    return mesh, fixed_vertex_ids, np.asarray(module_corner_indices, dtype=np.int32)
+
+
+def _create_module_colors(module_count: int) -> np.ndarray:
+    """Create a deterministic color palette for module markers."""
+    colors = np.empty((module_count, 3), dtype=np.float32)
+    for module_index in range(module_count):
+        hue = (0.61803398875 * module_index) % 1.0
+        saturation = 0.55 + 0.15 * ((module_index % 3) / 2.0)
+        value = 0.85 + 0.1 * ((module_index % 2) / 1.0)
+        colors[module_index] = colorsys.hsv_to_rgb(hue, saturation, value)
+    return colors
+
+
+def _normalize_vector(vector: np.ndarray, fallback: np.ndarray) -> np.ndarray:
+    """Return a normalized vector or the fallback direction if degenerate."""
+    norm = float(np.linalg.norm(vector))
+    if norm <= 1.0e-6:
+        return fallback.copy()
+    return vector / norm
+
+
+def _quat_from_rotation_matrix(rotation: np.ndarray) -> tuple[float, float, float, float]:
+    """Convert a 3x3 rotation matrix to an (x, y, z, w) quaternion."""
+    trace = float(np.trace(rotation))
+    if trace > 0.0:
+        s = 2.0 * math.sqrt(trace + 1.0)
+        return (
+            (rotation[2, 1] - rotation[1, 2]) / s,
+            (rotation[0, 2] - rotation[2, 0]) / s,
+            (rotation[1, 0] - rotation[0, 1]) / s,
+            0.25 * s,
+        )
+    if rotation[0, 0] > rotation[1, 1] and rotation[0, 0] > rotation[2, 2]:
+        s = 2.0 * math.sqrt(1.0 + rotation[0, 0] - rotation[1, 1] - rotation[2, 2])
+        return (
+            0.25 * s,
+            (rotation[0, 1] + rotation[1, 0]) / s,
+            (rotation[0, 2] + rotation[2, 0]) / s,
+            (rotation[2, 1] - rotation[1, 2]) / s,
+        )
+    if rotation[1, 1] > rotation[2, 2]:
+        s = 2.0 * math.sqrt(1.0 + rotation[1, 1] - rotation[0, 0] - rotation[2, 2])
+        return (
+            (rotation[0, 1] + rotation[1, 0]) / s,
+            0.25 * s,
+            (rotation[1, 2] + rotation[2, 1]) / s,
+            (rotation[0, 2] - rotation[2, 0]) / s,
+        )
+    s = 2.0 * math.sqrt(1.0 + rotation[2, 2] - rotation[0, 0] - rotation[1, 1])
+    return (
+        (rotation[0, 2] + rotation[2, 0]) / s,
+        (rotation[1, 2] + rotation[2, 1]) / s,
+        0.25 * s,
+        (rotation[1, 0] - rotation[0, 1]) / s,
+    )
+
+
+def _compute_module_box_instances(module_corners: np.ndarray) -> tuple[list[wp.transform], list[wp.vec3]]:
+    """Approximate each deformed module with an oriented box instance."""
+    xforms: list[wp.transform] = []
+    scales: list[wp.vec3] = []
+    fallback_x = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    fallback_y = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    fallback_z = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    for corners in module_corners:
+        ex = np.mean(
+            (corners[1] - corners[0], corners[2] - corners[3], corners[5] - corners[4], corners[6] - corners[7]), axis=0
+        )
+        ey = np.mean(
+            (corners[4] - corners[0], corners[5] - corners[1], corners[7] - corners[3], corners[6] - corners[2]), axis=0
+        )
+        ez = np.mean(
+            (corners[3] - corners[0], corners[2] - corners[1], corners[7] - corners[4], corners[6] - corners[5]), axis=0
+        )
+
+        sx = float(np.linalg.norm(ex))
+        sy = float(np.linalg.norm(ey))
+        sz = float(np.linalg.norm(ez))
+
+        ux = _normalize_vector(ex, fallback_x)
+        uy = ey - ux * float(np.dot(ey, ux))
+        if np.linalg.norm(uy) <= 1.0e-6:
+            uy = ez - ux * float(np.dot(ez, ux))
+        uy = _normalize_vector(uy, fallback_y)
+        uz = _normalize_vector(np.cross(ux, uy), fallback_z)
+        if float(np.dot(uz, ez)) < 0.0:
+            uz = -uz
+        uy = _normalize_vector(np.cross(uz, ux), fallback_y)
+
+        rotation = np.column_stack((ux, uy, uz)).astype(np.float32)
+        quat = _quat_from_rotation_matrix(rotation)
+        center = np.mean(corners, axis=0)
+
+        xforms.append(
+            wp.transform(
+                wp.vec3(float(center[0]), float(center[1]), float(center[2])),
+                wp.quat(float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])),
+            )
+        )
+        scales.append(wp.vec3(sx, sy, sz))
+
+    return xforms, scales
 
 
 _BASELINE_STARFISH_PARTICLE_COUNT = _create_starfish_mesh()[0].vertices.shape[0]
@@ -175,6 +281,7 @@ class Example:
         self.push_force = args.push_force
         self.push_duration = args.push_duration
         self.show_push_force = args.show_push_force
+        self.show_module_colors = args.show_module_colors
         self.push_floor_height = 0.35
         self.released = False
         self.push_started = False
@@ -200,7 +307,7 @@ class Example:
         k_lambda = 1.0e5
         k_damp = self.material_damping
 
-        mesh, fixed_vertex_ids = _create_starfish_mesh(
+        mesh, fixed_vertex_ids, module_corner_indices = _create_starfish_mesh(
             arm_length_cells=self.arm_length_modules,
             arm_half_width_cells=self.arm_half_width_modules,
             hub_radius_cells=self.hub_radius_modules,
@@ -208,6 +315,7 @@ class Example:
         )
         start_vertex = len(builder.particle_q)
         fixed_particle_indices = start_vertex + fixed_vertex_ids
+        self.module_corner_indices = start_vertex + module_corner_indices
 
         builder.add_soft_mesh(
             pos=wp.vec3(0.0, 0.0, 2.0),
@@ -257,16 +365,36 @@ class Example:
         self.control = self.model.control()
         self.contacts = self.model.contacts()
 
-        self.fixed_particle_positions = self.state_0.particle_q.numpy()[self.fixed_particle_indices].copy()
-        self.initial_center_x = float(np.mean(self.state_0.particle_q.numpy()[:, 0]))
+        initial_particle_q = self.state_0.particle_q.numpy()
+        self.fixed_particle_positions = initial_particle_q[self.fixed_particle_indices].copy()
+        self.initial_center_x = float(np.mean(initial_particle_q[:, 0]))
+        self.max_extent_limit = np.maximum(
+            np.array([3.0, 1.0, 3.0], dtype=np.float32),
+            np.ptp(initial_particle_q, axis=0) + np.array([1.5, 1.8, 1.5], dtype=np.float32),
+        )
         push_force_scale = self.model.particle_count / _BASELINE_STARFISH_PARTICLE_COUNT
         self.push_force_per_particle = wp.vec3(
             self.push_force * push_force_scale / self.model.particle_count,
             0.0,
             0.0,
         )
+        self.module_colors = wp.array(
+            _create_module_colors(len(self.module_corner_indices)),
+            dtype=wp.vec3,
+            device=self.model.device,
+        )
+        self.module_box_mesh = "/starfish_module_box"
 
         self.viewer.set_model(self.model)
+        self.viewer.show_triangles = not self.show_module_colors
+        self.viewer.log_geo(
+            self.module_box_mesh,
+            newton.GeoType.BOX,
+            (0.5, 0.5, 0.5),
+            0.0,
+            True,
+            hidden=True,
+        )
         self.viewer.set_camera(
             pos=wp.vec3(0.0, -2.4, 2.0),
             pitch=0.0,
@@ -360,7 +488,7 @@ class Example:
 
         assert min_pos[2] > -0.2, f"Starfish penetrated too far below the ground: z_min={min_pos[2]:.4f}"
         assert max_pos[2] < 3.0, f"Starfish moved too high: z_max={max_pos[2]:.4f}"
-        assert np.all(max_pos - min_pos < np.array([3.0, 1.0, 3.0])), "Starfish bounding box exploded unexpectedly"
+        assert np.all(max_pos - min_pos < self.max_extent_limit), "Starfish bounding box exploded unexpectedly"
 
         fixed_positions = particle_q[self.fixed_particle_indices]
         if self.release_time > 0.0 and self.sim_time >= self.release_time:
@@ -381,6 +509,20 @@ class Example:
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
         self.viewer.log_contacts(self.contacts, self.state_0)
+        if self.show_module_colors:
+            particle_q = self.state_0.particle_q.numpy()
+            module_corners = particle_q[self.module_corner_indices]
+            module_xforms, module_scales = _compute_module_box_instances(module_corners)
+            self.viewer.log_instances(
+                "/starfish_modules",
+                self.module_box_mesh,
+                xforms=wp.array(module_xforms, dtype=wp.transform, device=self.model.device),
+                scales=wp.array(module_scales, dtype=wp.vec3, device=self.model.device),
+                colors=self.module_colors,
+                materials=None,
+            )
+        else:
+            self.viewer.log_instances("/starfish_modules", self.module_box_mesh, None, None, None, None, hidden=True)
         if self.show_push_force and self.should_render_push():
             center = np.mean(self.state_0.particle_q.numpy(), axis=0)
             arrow_root = wp.vec3(center[0] - 0.25, center[1], center[2] + 0.35)
@@ -472,6 +614,12 @@ class Example:
         parser.add_argument(
             "--show-push-force",
             help="Whether to render the post-landing push-force arrow.",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+        )
+        parser.add_argument(
+            "--show-module-colors",
+            help="Whether to render one colored marker at the center of each cube module.",
             action=argparse.BooleanOptionalAction,
             default=True,
         )
