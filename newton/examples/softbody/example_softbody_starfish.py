@@ -215,7 +215,12 @@ def _quat_from_rotation_matrix(rotation: np.ndarray) -> tuple[float, float, floa
     )
 
 
-def _compute_module_box_instances(module_corners: np.ndarray) -> tuple[list[wp.transform], list[wp.vec3]]:
+def _compute_module_box_instances(
+    module_corners: np.ndarray,
+    module_world_indices: np.ndarray | None = None,
+    world_offsets: np.ndarray | None = None,
+    fixed_scale: float | None = None,
+) -> tuple[list[wp.transform], list[wp.vec3]]:
     """Approximate each deformed module with an oriented box instance."""
     xforms: list[wp.transform] = []
     scales: list[wp.vec3] = []
@@ -223,7 +228,7 @@ def _compute_module_box_instances(module_corners: np.ndarray) -> tuple[list[wp.t
     fallback_y = np.array([0.0, 1.0, 0.0], dtype=np.float32)
     fallback_z = np.array([0.0, 0.0, 1.0], dtype=np.float32)
 
-    for corners in module_corners:
+    for module_index, corners in enumerate(module_corners):
         ex = np.mean(
             (corners[1] - corners[0], corners[2] - corners[3], corners[5] - corners[4], corners[6] - corners[7]), axis=0
         )
@@ -251,6 +256,10 @@ def _compute_module_box_instances(module_corners: np.ndarray) -> tuple[list[wp.t
         rotation = np.column_stack((ux, uy, uz)).astype(np.float32)
         quat = _quat_from_rotation_matrix(rotation)
         center = np.mean(corners, axis=0)
+        if module_world_indices is not None and world_offsets is not None:
+            world_index = int(module_world_indices[module_index])
+            if 0 <= world_index < len(world_offsets):
+                center = center + world_offsets[world_index]
 
         xforms.append(
             wp.transform(
@@ -258,9 +267,100 @@ def _compute_module_box_instances(module_corners: np.ndarray) -> tuple[list[wp.t
                 wp.quat(float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])),
             )
         )
-        scales.append(wp.vec3(sx, sy, sz))
+        if fixed_scale is None:
+            scales.append(wp.vec3(sx, sy, sz))
+        else:
+            scales.append(wp.vec3(fixed_scale, fixed_scale, fixed_scale))
 
     return xforms, scales
+
+
+def _build_starfish_world_builder(
+    *,
+    cell_size: float,
+    density: float,
+    k_mu: float,
+    k_lambda: float,
+    k_damp: float,
+    particle_radius: float,
+    arm_length_cells: int,
+    arm_half_width_cells: float,
+    hub_radius_cells: float,
+    thickness_cells: int,
+    spawn_height: float = 2.0,
+    pin_particles: bool = True,
+    initial_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> tuple[newton.ModelBuilder, np.ndarray, np.ndarray, np.ndarray]:
+    """Build one starfish world and return local fixed-particle and module metadata."""
+    world_builder = newton.ModelBuilder()
+    mesh, fixed_vertex_ids, module_corner_indices = _create_starfish_mesh(
+        arm_length_cells=arm_length_cells,
+        arm_half_width_cells=arm_half_width_cells,
+        hub_radius_cells=hub_radius_cells,
+        thickness_cells=thickness_cells,
+    )
+
+    world_builder.add_soft_mesh(
+        pos=wp.vec3(0.0, 0.0, spawn_height),
+        rot=wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.pi / 2.0),
+        scale=cell_size,
+        vel=wp.vec3(*initial_velocity),
+        mesh=mesh,
+        density=density,
+        k_mu=k_mu,
+        k_lambda=k_lambda,
+        k_damp=k_damp,
+        particle_radius=particle_radius,
+    )
+
+    if pin_particles:
+        fixed_particle_indices = fixed_vertex_ids.astype(np.int32, copy=False)
+        fixed_particle_masses = np.array(
+            [world_builder.particle_mass[int(particle_index)] for particle_index in fixed_particle_indices],
+            dtype=np.float32,
+        )
+        for particle_index in fixed_particle_indices:
+            world_builder.particle_mass[int(particle_index)] = 0.0
+    else:
+        fixed_particle_indices = np.empty(0, dtype=np.int32)
+        fixed_particle_masses = np.empty(0, dtype=np.float32)
+
+    return world_builder, fixed_particle_indices, fixed_particle_masses, module_corner_indices
+
+
+def _create_heterogeneous_variant_specs(
+    arm_length_modules: int,
+    arm_half_width_modules: float,
+    hub_radius_modules: float,
+    thickness_modules: int,
+) -> list[tuple[int, float, float, int]]:
+    """Create a small set of visibly different starfish variants for multi-world visualization."""
+    return [
+        (
+            max(6, arm_length_modules - 6),
+            max(1.1, arm_half_width_modules - 0.35),
+            max(1.8, hub_radius_modules - 0.5),
+            max(2, thickness_modules - 1),
+        ),
+        (
+            max(7, arm_length_modules - 2),
+            arm_half_width_modules,
+            hub_radius_modules,
+            thickness_modules,
+        ),
+        (
+            arm_length_modules + 2,
+            arm_half_width_modules + 0.2,
+            hub_radius_modules + 0.35,
+            thickness_modules,
+        ),
+        (
+            arm_length_modules + 5,
+            arm_half_width_modules + 0.45,
+            hub_radius_modules + 0.7,
+            thickness_modules + 1,
+        ),
+    ]
 
 
 _BASELINE_STARFISH_PARTICLE_COUNT = _create_starfish_mesh()[0].vertices.shape[0]
@@ -277,11 +377,13 @@ class Example:
         self.material_damping = args.material_damping
         self.contact_damping = args.contact_damping
         self.release_time = args.release_time
-        self.release_kick_speed = args.release_kick_speed
+        self.release_kick_speed = 0.0 if args.heterogeneous_worlds_demo else args.release_kick_speed
         self.push_force = args.push_force
         self.push_duration = args.push_duration
         self.show_push_force = args.show_push_force
         self.show_module_colors = args.show_module_colors
+        self.heterogeneous_worlds_demo = args.heterogeneous_worlds_demo
+        self.world_offset_spacing = args.world_offset_spacing
         self.push_floor_height = 0.35
         self.released = False
         self.push_started = False
@@ -306,46 +408,68 @@ class Example:
         k_mu = 1.0e5
         k_lambda = 1.0e5
         k_damp = self.material_damping
+        spawn_height = 2.0
+        pin_particles = not self.heterogeneous_worlds_demo
+        initial_velocity = (0.0, 0.0, -0.75) if self.heterogeneous_worlds_demo else (0.0, 0.0, 0.0)
 
-        mesh, fixed_vertex_ids, module_corner_indices = _create_starfish_mesh(
-            arm_length_cells=self.arm_length_modules,
-            arm_half_width_cells=self.arm_half_width_modules,
-            hub_radius_cells=self.hub_radius_modules,
-            thickness_cells=self.thickness_modules,
-        )
-        start_vertex = len(builder.particle_q)
-        fixed_particle_indices = start_vertex + fixed_vertex_ids
-        self.module_corner_indices = start_vertex + module_corner_indices
+        if self.heterogeneous_worlds_demo:
+            variant_specs = _create_heterogeneous_variant_specs(
+                arm_length_modules=self.arm_length_modules,
+                arm_half_width_modules=self.arm_half_width_modules,
+                hub_radius_modules=self.hub_radius_modules,
+                thickness_modules=self.thickness_modules,
+            )
+        else:
+            variant_specs = [
+                (
+                    self.arm_length_modules,
+                    self.arm_half_width_modules,
+                    self.hub_radius_modules,
+                    self.thickness_modules,
+                )
+            ]
 
-        builder.add_soft_mesh(
-            pos=wp.vec3(0.0, 0.0, 2.0),
-            rot=wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.pi / 2.0),
-            scale=cell_size,
-            vel=wp.vec3(0.0, 0.0, 0.0),
-            mesh=mesh,
-            density=density,
-            k_mu=k_mu,
-            k_lambda=k_lambda,
-            k_damp=k_damp,
-            particle_radius=particle_radius,
-        )
+        fixed_particle_index_parts: list[np.ndarray] = []
+        fixed_particle_mass_parts: list[np.ndarray] = []
+        module_corner_parts: list[np.ndarray] = []
+        module_world_index_parts: list[np.ndarray] = []
 
-        fixed_particle_masses = np.array(
-            [builder.particle_mass[int(particle_index)] for particle_index in fixed_particle_indices],
-            dtype=np.float32,
-        )
+        for world_index, (arm_length, arm_half_width, hub_radius, thickness) in enumerate(variant_specs):
+            world_builder, local_fixed_particle_indices, local_fixed_particle_masses, local_module_corner_indices = (
+                _build_starfish_world_builder(
+                    cell_size=cell_size,
+                    density=density,
+                    k_mu=k_mu,
+                    k_lambda=k_lambda,
+                    k_damp=k_damp,
+                    particle_radius=particle_radius,
+                    arm_length_cells=arm_length,
+                    arm_half_width_cells=arm_half_width,
+                    hub_radius_cells=hub_radius,
+                    thickness_cells=thickness,
+                    spawn_height=spawn_height,
+                    pin_particles=pin_particles,
+                    initial_velocity=initial_velocity,
+                )
+            )
 
-        self.fixed_particle_indices = fixed_particle_indices
-        self.fixed_particle_indices_wp = wp.array(self.fixed_particle_indices, dtype=int)
-        self.fixed_particle_masses = wp.array(fixed_particle_masses, dtype=float)
-        self.fixed_particle_inv_masses = wp.array(1.0 / fixed_particle_masses, dtype=float)
+            start_vertex = len(builder.particle_q)
+            builder.add_world(world_builder)
+            fixed_particle_index_parts.append(start_vertex + local_fixed_particle_indices)
+            fixed_particle_mass_parts.append(local_fixed_particle_masses)
+            module_corner_parts.append(start_vertex + local_module_corner_indices)
+            module_world_index_parts.append(np.full(local_module_corner_indices.shape[0], world_index, dtype=np.int32))
 
-        for particle_index in self.fixed_particle_indices:
-            builder.particle_mass[int(particle_index)] = 0.0
-
+        self.fixed_particle_indices = np.concatenate(fixed_particle_index_parts).astype(np.int32, copy=False)
+        fixed_particle_masses = np.concatenate(fixed_particle_mass_parts).astype(np.float32, copy=False)
+        self.module_corner_indices = np.concatenate(module_corner_parts, axis=0).astype(np.int32, copy=False)
+        self.module_world_indices = np.concatenate(module_world_index_parts).astype(np.int32, copy=False)
         builder.color()
 
         self.model = builder.finalize()
+        self.fixed_particle_indices_wp = wp.array(self.fixed_particle_indices, dtype=int, device=self.model.device)
+        self.fixed_particle_masses = wp.array(fixed_particle_masses, dtype=float, device=self.model.device)
+        self.fixed_particle_inv_masses = wp.array(1.0 / fixed_particle_masses, dtype=float, device=self.model.device)
         self.model.soft_contact_ke = 1.0e2
         self.model.soft_contact_kd = self.contact_damping
         self.model.soft_contact_mu = 1.0
@@ -364,6 +488,7 @@ class Example:
         self.state_1 = self.model.state()
         self.control = self.model.control()
         self.contacts = self.model.contacts()
+        self.released = self.fixed_particle_indices.size == 0
 
         initial_particle_q = self.state_0.particle_q.numpy()
         self.fixed_particle_positions = initial_particle_q[self.fixed_particle_indices].copy()
@@ -383,9 +508,12 @@ class Example:
             dtype=wp.vec3,
             device=self.model.device,
         )
+        self.module_box_scale = 0.92 * cell_size
         self.module_box_mesh = "/starfish_module_box"
 
         self.viewer.set_model(self.model)
+        if self.model.world_count > 1:
+            self.viewer.set_world_offsets((self.world_offset_spacing, self.world_offset_spacing, 0.0))
         self.viewer.show_triangles = not self.show_module_colors
         self.viewer.log_geo(
             self.module_box_mesh,
@@ -395,16 +523,20 @@ class Example:
             True,
             hidden=True,
         )
+        camera_distance = max(2.4, 0.85 * math.sqrt(max(1, self.model.world_count)) * self.world_offset_spacing + 1.0)
         self.viewer.set_camera(
-            pos=wp.vec3(0.0, -2.4, 2.0),
+            pos=wp.vec3(0.0, -camera_distance, 2.0 + 0.12 * camera_distance),
             pitch=0.0,
             yaw=-270.0,
         )
         self.capture()
 
     def capture(self):
-        # Timed release changes particle mass buffers, so keep stepping explicit.
-        if wp.get_device().is_cuda and self.release_time <= 0.0:
+        if self.release_time <= 0.0 and not self.released:
+            self.release_starfish()
+
+        # Timed release changes particle mass buffers, so only pre-capture the always-released case.
+        if wp.get_device().is_cuda and self.released:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph
@@ -412,6 +544,10 @@ class Example:
             self.graph = None
 
     def release_starfish(self):
+        if self.fixed_particle_indices.size == 0:
+            self.released = True
+            return
+
         wp.launch(
             _restore_particle_masses,
             dim=len(self.fixed_particle_indices),
@@ -471,7 +607,7 @@ class Example:
     def step(self):
         if not self.released and self.sim_time >= self.release_time:
             self.release_starfish()
-        if self.released and not self.push_started and self.is_on_floor():
+        if self.model.world_count == 1 and self.released and not self.push_started and self.is_on_floor():
             self.start_floor_push()
 
         if self.graph:
@@ -491,7 +627,9 @@ class Example:
         assert np.all(max_pos - min_pos < self.max_extent_limit), "Starfish bounding box exploded unexpectedly"
 
         fixed_positions = particle_q[self.fixed_particle_indices]
-        if self.release_time > 0.0 and self.sim_time >= self.release_time:
+        if self.fixed_particle_indices.size == 0:
+            assert min_pos[2] < 0.8, "Unpinned starfish worlds did not settle toward the floor"
+        elif self.release_time > 0.0 and self.sim_time >= self.release_time:
             displacement = np.linalg.norm(fixed_positions - self.fixed_particle_positions, axis=1)
             assert self.released, "Starfish was not released"
             assert min_pos[2] < 0.5, "Starfish did not drop close to the floor after release"
@@ -512,7 +650,13 @@ class Example:
         if self.show_module_colors:
             particle_q = self.state_0.particle_q.numpy()
             module_corners = particle_q[self.module_corner_indices]
-            module_xforms, module_scales = _compute_module_box_instances(module_corners)
+            world_offsets = self.viewer.world_offsets.numpy() if self.viewer.world_offsets is not None else None
+            module_xforms, module_scales = _compute_module_box_instances(
+                module_corners,
+                module_world_indices=self.module_world_indices,
+                world_offsets=world_offsets,
+                fixed_scale=self.module_box_scale,
+            )
             self.viewer.log_instances(
                 "/starfish_modules",
                 self.module_box_mesh,
@@ -523,7 +667,7 @@ class Example:
             )
         else:
             self.viewer.log_instances("/starfish_modules", self.module_box_mesh, None, None, None, None, hidden=True)
-        if self.show_push_force and self.should_render_push():
+        if self.show_push_force and self.model.world_count == 1 and self.should_render_push():
             center = np.mean(self.state_0.particle_q.numpy(), axis=0)
             arrow_root = wp.vec3(center[0] - 0.25, center[1], center[2] + 0.35)
             arrow_mid = wp.vec3(center[0] + 0.35, center[1], center[2] + 0.35)
@@ -619,9 +763,21 @@ class Example:
         )
         parser.add_argument(
             "--show-module-colors",
-            help="Whether to render one colored marker at the center of each cube module.",
+            help="Whether to render one colored box overlay for each cube module.",
             action=argparse.BooleanOptionalAction,
             default=True,
+        )
+        parser.add_argument(
+            "--heterogeneous-worlds-demo",
+            help="Build several starfish variants as separate worlds and separate them visually in the viewer.",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+        )
+        parser.add_argument(
+            "--world-offset-spacing",
+            help="Viewer-only spacing [m] used to separate multiple starfish worlds.",
+            type=float,
+            default=3.0,
         )
         return parser
 

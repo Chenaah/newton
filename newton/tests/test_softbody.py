@@ -13,6 +13,7 @@ from newton._src.solvers.vbd.particle_vbd_kernels import (
     vec9,
 )
 from newton._src.solvers.vbd.solver_vbd import SolverVBD
+from newton.examples.softbody.example_softbody_starfish import _create_starfish_mesh
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -248,6 +249,37 @@ def _build_model_with_soft_mesh(vertices: list[tuple[float, float, float]], tets
     )
     builder.color()
     return builder.finalize(device="cpu")
+
+
+def _build_starfish_world(
+    *,
+    arm_length_cells: int,
+    arm_half_width_cells: float,
+    hub_radius_cells: float,
+    thickness_cells: int,
+    cell_size: float = 0.08,
+):
+    """Create one starfish softbody builder plus its particle count."""
+    builder = ModelBuilder()
+    mesh, _fixed_vertex_ids, _module_corner_indices = _create_starfish_mesh(
+        arm_length_cells=arm_length_cells,
+        arm_half_width_cells=arm_half_width_cells,
+        hub_radius_cells=hub_radius_cells,
+        thickness_cells=thickness_cells,
+    )
+    builder.add_soft_mesh(
+        pos=wp.vec3(0.0, 0.0, 1.25),
+        rot=wp.quat_identity(),
+        scale=cell_size,
+        vel=wp.vec3(0.0, 0.0, 0.0),
+        mesh=mesh,
+        density=1.0e3,
+        k_mu=1.0e5,
+        k_lambda=1.0e5,
+        k_damp=1.0e-3,
+        particle_radius=0.02,
+    )
+    return builder, len(mesh.vertices)
 
 
 def _expected_tet_adjacency(particle_count: int, tet_indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -503,6 +535,64 @@ def test_tet_energy(test, device):
             )
 
 
+def test_vbd_heterogeneous_worlds_with_starfish_variants(test, device):
+    """Two different starfish softbodies should step correctly as separate worlds."""
+    world_small, small_particle_count = _build_starfish_world(
+        arm_length_cells=6,
+        arm_half_width_cells=1.25,
+        hub_radius_cells=2.0,
+        thickness_cells=2,
+    )
+    world_large, large_particle_count = _build_starfish_world(
+        arm_length_cells=9,
+        arm_half_width_cells=1.6,
+        hub_radius_cells=2.6,
+        thickness_cells=3,
+    )
+
+    scene = ModelBuilder()
+    scene.add_world(world_small)
+    scene.add_world(world_large)
+    scene.color()
+
+    model = scene.finalize(device=device)
+    model.set_gravity((0.0, 0.0, -9.81))
+
+    test.assertEqual(model.world_count, 2)
+
+    particle_world_start = model.particle_world_start.numpy()
+    particle_counts = [
+        int(particle_world_start[world_id + 1] - particle_world_start[world_id])
+        for world_id in range(model.world_count)
+    ]
+    test.assertEqual(particle_counts[0], small_particle_count)
+    test.assertEqual(particle_counts[1], large_particle_count)
+    test.assertNotEqual(particle_counts[0], particle_counts[1], "Expected heterogeneous particle counts per world")
+
+    solver = SolverVBD(model, iterations=4)
+    state_0 = model.state()
+    state_1 = model.state()
+    control = model.control()
+
+    initial_particle_q = state_0.particle_q.numpy().copy()
+
+    dt = 1.0e-3
+    for _ in range(8):
+        state_0.clear_forces()
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+
+    particle_q = state_0.particle_q.numpy()
+    test.assertTrue(np.isfinite(particle_q).all(), "heterogeneous multi-world VBD produced non-finite particle state")
+
+    for world_id in range(model.world_count):
+        start = particle_world_start[world_id]
+        end = particle_world_start[world_id + 1]
+        initial_mean_z = float(np.mean(initial_particle_q[start:end, 2]))
+        final_mean_z = float(np.mean(particle_q[start:end, 2]))
+        test.assertLess(final_mean_z, initial_mean_z - 1.0e-5, f"world {world_id} starfish did not respond to gravity")
+
+
 devices = get_test_devices(mode="basic")
 add_function_test(TestSoftBody, "test_tet_adjacency_single_tet", test_tet_adjacency_single_tet, devices=devices)
 add_function_test(
@@ -510,6 +600,12 @@ add_function_test(
 )
 add_function_test(TestSoftBody, "test_tet_graph_coloring_is_valid", test_tet_graph_coloring_is_valid, devices=devices)
 add_function_test(TestSoftBody, "test_tet_energy", test_tet_energy, devices=devices)
+add_function_test(
+    TestSoftBody,
+    "test_vbd_heterogeneous_worlds_with_starfish_variants",
+    test_vbd_heterogeneous_worlds_with_starfish_variants,
+    devices=devices,
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)
